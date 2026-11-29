@@ -5,6 +5,9 @@ const PUBLICATION_URL = 'https://projectmartian.substack.com';
 const PAGE_SIZE = 20;
 const CACHE_MS = 5 * 60 * 1000;
 const MAX_BYTES = 2 * 1024 * 1024;
+const REQUESTER_WINDOW_MS = 60 * 1000;
+const MAX_REQUESTER_FETCHES = 12;
+const MAX_REQUESTERS = 256;
 
 const publicUrl = z.url().refine(value => {
   const url = new URL(value);
@@ -75,22 +78,46 @@ export function registerBlog(app: FastifyInstance) {
   type Page = Awaited<ReturnType<typeof fetchPage>>;
   const cache = new Map<number, { expires: number; page: Page }>();
   const pending = new Map<number, Promise<Page>>();
+  const activeRequesters = new Set<string>();
+  const requesterFetches = new Map<string, number>();
+  let nextWindow = 0;
+  let furthestOffset = 0;
 
   app.get('/api/blog', async (request, reply) => {
     const query = querySchema.safeParse(request.query);
     if (!query.success) return reply.code(400).send({ detail: 'Use a non-negative offset in multiples of 20.' });
     const { offset } = query.data;
+    if (offset > furthestOffset) {
+      return reply.code(400).send({ detail: 'Start from the newest posts and follow the archive in order.' });
+    }
     const entry = cache.get(offset);
     if (entry && entry.expires > Date.now()) return entry.page;
     cache.delete(offset);
     let task = pending.get(offset);
     if (!task) {
       if (pending.size >= 4) return reply.code(429).send({ detail: 'The blog is busy. Please try again shortly.' });
+      const now = Date.now();
+      if (now >= nextWindow) {
+        requesterFetches.clear();
+        nextWindow = now + REQUESTER_WINDOW_MS;
+      }
+      const requester = request.ip;
+      const used = requesterFetches.get(requester) ?? 0;
+      if (activeRequesters.has(requester) || used >= MAX_REQUESTER_FETCHES ||
+          (used === 0 && requesterFetches.size >= MAX_REQUESTERS)) {
+        return reply.code(429).send({ detail: 'Please wait before loading another page from Substack.' });
+      }
+      activeRequesters.add(requester);
+      requesterFetches.set(requester, used + 1);
       task = fetchPage(offset).then(page => {
+        if (page.next_offset !== null) furthestOffset = Math.max(furthestOffset, page.next_offset);
         if (cache.size >= 100) cache.delete(cache.keys().next().value!);
         cache.set(offset, { expires: Date.now() + CACHE_MS, page });
         return page;
-      }).finally(() => { pending.delete(offset); });
+      }).finally(() => {
+        pending.delete(offset);
+        activeRequesters.delete(requester);
+      });
       pending.set(offset, task);
     }
     try { return await task; }
