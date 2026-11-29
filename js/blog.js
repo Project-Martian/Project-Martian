@@ -36,6 +36,14 @@
     status.textContent=reset?'Loading posts from Substack…':'Loading older posts…';
     try{
       const response=await fetch('/api/blog?offset='+next,{cache:'no-store'});
+      if(response.status===400 && !reset){
+        const error=await response.json();
+        if(error.code==='restart_pagination'){
+          more.hidden=true;
+          status.textContent='The archive changed. Choose Refresh posts to start from the newest page.';
+          return;
+        }
+      }
       if(!response.ok)throw new Error('unavailable');
       const data=await response.json();
       for(const post of data.posts){if(!seen.has(post.id)){list.append(postCard(post));seen.add(post.id);}}

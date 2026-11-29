@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 
@@ -7,7 +8,7 @@ const CACHE_MS = 5 * 60 * 1000;
 const MAX_BYTES = 2 * 1024 * 1024;
 const REQUESTER_WINDOW_MS = 60 * 1000;
 const MAX_REQUESTER_FETCHES = 12;
-const MAX_REQUESTERS = 256;
+const REQUESTER_BUCKETS = 4096;
 
 const publicUrl = z.url().refine(value => {
   const url = new URL(value);
@@ -79,7 +80,8 @@ export function registerBlog(app: FastifyInstance) {
   const cache = new Map<number, { expires: number; page: Page }>();
   const pending = new Map<number, Promise<Page>>();
   const activeRequesters = new Set<string>();
-  const requesterFetches = new Map<string, number>();
+  const requesterKey = randomBytes(32);
+  const requesterFetches = new Uint8Array(REQUESTER_BUCKETS);
   let nextWindow = 0;
   let furthestOffset = 0;
 
@@ -88,7 +90,10 @@ export function registerBlog(app: FastifyInstance) {
     if (!query.success) return reply.code(400).send({ detail: 'Use a non-negative offset in multiples of 20.' });
     const { offset } = query.data;
     if (offset > furthestOffset) {
-      return reply.code(400).send({ detail: 'Start from the newest posts and follow the archive in order.' });
+      return reply.code(400).send({
+        code: 'restart_pagination',
+        detail: 'Start from the newest posts and follow the archive in order.',
+      });
     }
     const entry = cache.get(offset);
     if (entry && entry.expires > Date.now()) return entry.page;
@@ -98,17 +103,17 @@ export function registerBlog(app: FastifyInstance) {
       if (pending.size >= 4) return reply.code(429).send({ detail: 'The blog is busy. Please try again shortly.' });
       const now = Date.now();
       if (now >= nextWindow) {
-        requesterFetches.clear();
+        requesterFetches.fill(0);
         nextWindow = now + REQUESTER_WINDOW_MS;
       }
       const requester = request.ip;
-      const used = requesterFetches.get(requester) ?? 0;
-      if (activeRequesters.has(requester) || used >= MAX_REQUESTER_FETCHES ||
-          (used === 0 && requesterFetches.size >= MAX_REQUESTERS)) {
+      // Fixed, process-keyed buckets bound accounting memory without rejecting newcomers by arrival order.
+      const bucket = createHmac('sha256', requesterKey).update(requester).digest().readUInt32BE() % REQUESTER_BUCKETS;
+      if (activeRequesters.has(requester) || requesterFetches[bucket] >= MAX_REQUESTER_FETCHES) {
         return reply.code(429).send({ detail: 'Please wait before loading another page from Substack.' });
       }
       activeRequesters.add(requester);
-      requesterFetches.set(requester, used + 1);
+      requesterFetches[bucket] += 1;
       task = fetchPage(offset).then(page => {
         if (page.next_offset !== null) furthestOffset = Math.max(furthestOffset, page.next_offset);
         if (cache.size >= 100) cache.delete(cache.keys().next().value!);
